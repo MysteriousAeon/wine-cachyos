@@ -153,6 +153,10 @@ static IMAGE_TLS_DIRECTORY *tls_dirs;  /* array of TLS directories */
 static ULONG tls_thread_count;         /* number of threads for which ThreadLocalStoragePointer is allocated in TEB. */
 
 static RTL_CRITICAL_SECTION loader_section;
+/* This is deliberately distinct from loader_section. It serializes normal
+ * process exits beginning at the pre-exit linearization point, while leaving
+ * the callback free to take ordinary loader locks itself. */
+static RTL_CRITICAL_SECTION process_exit_section;
 static RTL_CRITICAL_SECTION_DEBUG critsect_debug =
 {
     0, 0, &loader_section,
@@ -160,6 +164,22 @@ static RTL_CRITICAL_SECTION_DEBUG critsect_debug =
       0, 0, { (DWORD_PTR)(__FILE__ ": loader_section") }
 };
 static RTL_CRITICAL_SECTION loader_section = { &critsect_debug, -1, 0, 0, 0, 0 };
+static RTL_CRITICAL_SECTION_DEBUG process_exit_critsect_debug =
+{
+    0, 0, &process_exit_section,
+    { &process_exit_critsect_debug.ProcessLocksList, &process_exit_critsect_debug.ProcessLocksList },
+      0, 0, { (DWORD_PTR)(__FILE__ ": process_exit_section") }
+};
+static RTL_CRITICAL_SECTION process_exit_section = { &process_exit_critsect_debug, -1, 0, 0, 0, 0 };
+
+static WINE_PROCESS_PRE_EXIT_CALLBACK process_pre_exit_callback;
+static void *process_pre_exit_context;
+static BOOL process_pre_exit_started;
+/* This private test probe runs immediately before process-exit serialization.
+ * It is used only by the ntdll pre-exit test to prove a racing caller reached
+ * the actual critical-section boundary. */
+static void (WINAPI *process_exit_test_hook)(void *);
+static void *process_exit_test_context;
 
 static CRITICAL_SECTION dlldir_section;
 static CRITICAL_SECTION_DEBUG dlldir_critsect_debug =
@@ -4262,12 +4282,103 @@ void WINAPI LdrShutdownProcess(void)
     process_detach();
 }
 
+/******************************************************************
+ *      __wine_register_process_pre_exit_callback (NTDLL.@)
+ *
+ * This deliberately accepts only one process-wide callback.  Pinning the
+ * module is part of registration: unregistering removes the callback, but
+ * deliberately does not make a previously registered module unloadable.
+ * That makes the callback address valid until process termination.
+ */
+BOOL WINAPI __wine_register_process_pre_exit_callback( WINE_PROCESS_PRE_EXIT_CALLBACK callback,
+                                                        void *context, HMODULE module )
+{
+    BOOL ret = FALSE;
+
+    if (!callback || !module) return FALSE;
+
+    RtlEnterCriticalSection( &process_exit_section );
+    if (!process_pre_exit_started && !process_pre_exit_callback &&
+        !LdrAddRefDll( LDR_ADDREF_DLL_PIN, module ))
+    {
+        process_pre_exit_callback = callback;
+        process_pre_exit_context = context;
+        ret = TRUE;
+    }
+    RtlLeaveCriticalSection( &process_exit_section );
+    return ret;
+}
+
+/******************************************************************
+ *      __wine_unregister_process_pre_exit_callback (NTDLL.@)
+ *
+ * Returning TRUE is the unregister linearization point: the exit owner uses
+ * this same lock while it invokes the callback, so it cannot run afterwards.
+ */
+BOOL WINAPI __wine_unregister_process_pre_exit_callback( WINE_PROCESS_PRE_EXIT_CALLBACK callback,
+                                                          void *context )
+{
+    BOOL ret = FALSE;
+
+    RtlEnterCriticalSection( &process_exit_section );
+    if (!process_pre_exit_started && process_pre_exit_callback == callback &&
+        process_pre_exit_context == context)
+    {
+        process_pre_exit_callback = NULL;
+        process_pre_exit_context = NULL;
+        ret = TRUE;
+    }
+    RtlLeaveCriticalSection( &process_exit_section );
+    return ret;
+}
+
+/******************************************************************
+ *      __wine_set_process_exit_test_hook (NTDLL.@)
+ *
+ * Private test instrumentation. The hook is deliberately before the lock so
+ * a test can observe a contending RtlExitUserProcess at the lock boundary.
+ */
+BOOL WINAPI __wine_set_process_exit_test_hook( void (WINAPI *hook)(void *), void *context )
+{
+    BOOL ret = FALSE;
+
+    RtlEnterCriticalSection( &process_exit_section );
+    if (!process_pre_exit_started)
+    {
+        process_exit_test_hook = hook;
+        process_exit_test_context = context;
+        ret = TRUE;
+    }
+    RtlLeaveCriticalSection( &process_exit_section );
+    return ret;
+}
+
 
 /******************************************************************
  *		RtlExitUserProcess (NTDLL.@)
  */
 void WINAPI RtlExitUserProcess( DWORD status )
 {
+    /* This acquisition is the normal-exit linearization point.  Keep it held
+     * through the first NtTerminateProcess: another ExitProcess caller cannot
+     * terminate secondary threads while the pre-exit callback is running. */
+    if (process_exit_test_hook)
+        process_exit_test_hook( process_exit_test_context );
+    RtlEnterCriticalSection( &process_exit_section );
+
+    /* RTL critical sections recurse on the owning thread. A recursive exit
+     * from the callback must return to that callback; it must neither invoke
+     * it again nor start teardown ahead of the original exit owner. */
+    if (process_pre_exit_started)
+    {
+        RtlLeaveCriticalSection( &process_exit_section );
+        return;
+    }
+    process_pre_exit_started = TRUE;
+    if (process_pre_exit_callback)
+        process_pre_exit_callback( process_pre_exit_context );
+
+    /* The callback ran outside loader_section, before any thread teardown. */
     RtlEnterCriticalSection( &loader_section );
     RtlAcquirePebLock();
     NtTerminateProcess( 0, status );

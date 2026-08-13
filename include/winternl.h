@@ -4069,6 +4069,11 @@ typedef void (CALLBACK *PLDR_DLL_NOTIFICATION_FUNCTION)(ULONG, LDR_DLL_NOTIFICAT
 /* flag for LdrAddRefDll */
 #define LDR_ADDREF_DLL_PIN              0x00000001
 
+/* Wine-private normal-process-exit hook. This is intentionally not a
+ * Windows API; it is for an in-process Wine component that needs to finish
+ * work before RtlExitUserProcess terminates secondary threads. */
+typedef void (WINAPI *WINE_PROCESS_PRE_EXIT_CALLBACK)(void *context);
+
 /* flags for LdrGetDllHandleEx */
 #define LDR_GET_DLL_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT 0x00000001
 #define LDR_GET_DLL_HANDLE_EX_FLAG_PIN                0x00000002
@@ -4590,6 +4595,10 @@ NTSYSAPI void      WINAPI DbgUserBreakPoint(void);
 NTSYSAPI NTSTATUS  WINAPI LdrAccessResource(HMODULE,const IMAGE_RESOURCE_DATA_ENTRY*,void**,PULONG);
 NTSYSAPI NTSTATUS  WINAPI LdrAddDllDirectory(const UNICODE_STRING*,void**);
 NTSYSAPI NTSTATUS  WINAPI LdrAddRefDll(ULONG,HMODULE);
+BOOL WINAPI __wine_register_process_pre_exit_callback( WINE_PROCESS_PRE_EXIT_CALLBACK callback,
+                                                        void *context, HMODULE module );
+BOOL WINAPI __wine_unregister_process_pre_exit_callback( WINE_PROCESS_PRE_EXIT_CALLBACK callback,
+                                                          void *context );
 NTSYSAPI NTSTATUS  WINAPI LdrDisableThreadCalloutsForDll(HMODULE);
 NTSYSAPI NTSTATUS  WINAPI LdrFindEntryForAddress(const void*, PLDR_DATA_TABLE_ENTRY*);
 NTSYSAPI NTSTATUS  WINAPI LdrFindResourceDirectory_U(HMODULE,const LDR_RESOURCE_INFO*,ULONG,const IMAGE_RESOURCE_DIRECTORY**);
@@ -5028,7 +5037,9 @@ NTSYSAPI BOOL      WINAPI RtlEqualPrefixSid(PSID,PSID);
 NTSYSAPI BOOL      WINAPI RtlEqualSid(PSID,PSID);
 NTSYSAPI BOOLEAN   WINAPI RtlEqualUnicodeString(const UNICODE_STRING*,const UNICODE_STRING*,BOOLEAN);
 NTSYSAPI void      WINAPI RtlEraseUnicodeString(UNICODE_STRING*);
-NTSYSAPI void      DECLSPEC_NORETURN WINAPI RtlExitUserProcess(ULONG);
+/* A pre-exit callback may make a same-thread recursive call. In that one
+ * serialized case it returns to the callback, so this cannot be noreturn. */
+NTSYSAPI void      WINAPI RtlExitUserProcess(ULONG);
 NTSYSAPI void      DECLSPEC_NORETURN WINAPI RtlExitUserThread(ULONG);
 NTSYSAPI NTSTATUS  WINAPI RtlExpandEnvironmentStrings(const WCHAR*,WCHAR*,SIZE_T,WCHAR*,SIZE_T,SIZE_T*);
 NTSYSAPI NTSTATUS  WINAPI RtlExpandEnvironmentStrings_U(PCWSTR, const UNICODE_STRING*, UNICODE_STRING*, ULONG*);
